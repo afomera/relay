@@ -52,6 +52,7 @@ impl RenewalWorker {
         let horizon = (time::OffsetDateTime::now_utc() + time::Duration::days(30)).unix_timestamp();
         self.tick_base(horizon).await?;
         self.tick_custom_wildcards(horizon).await?;
+        self.tick_reservations(horizon).await?;
         Ok(())
     }
 
@@ -262,6 +263,77 @@ impl RenewalWorker {
         }
         // One refresh at the end of the loop — individual failures don't
         // block others from being installed.
+        let _ = self.store.refresh().await;
+        Ok(())
+    }
+
+    /// Reserved subdomains (`<label>.<base>`) need their own
+    /// `*.<label>.<base>` wildcard cert: the base wildcard `*.<base>` only
+    /// covers a single label, so `foo.<label>.<base>` would otherwise fall
+    /// back to the self-signed cert. Reservations live under a zone we
+    /// control, so issuance is a plain DNS-01 in our own zone via
+    /// `issue_wildcard` — no CNAME delegation (that's only for custom
+    /// domains). The bare `<label>.<base>` apex is already covered by the
+    /// base wildcard, but we persist its row too so the reservation cert is
+    /// self-contained, mirroring `tick_custom_wildcards`.
+    async fn tick_reservations(&self, horizon: i64) -> anyhow::Result<()> {
+        let reservations = dao::list_all_reservations(&self.db).await?;
+        if reservations.is_empty() {
+            return Ok(());
+        }
+
+        for r in reservations {
+            let apex = format!("{}.{}", r.label, self.opts.base_domain);
+            let wildcard_name = format!("*.{apex}");
+            let existing = match dao::latest_cert_for(&self.db, &wildcard_name).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(e = %format!("{e:#}"), hostname = %apex, "reservation cert lookup failed");
+                    continue;
+                }
+            };
+            let needs_issuance = match &existing {
+                None => true,
+                Some(c) => c.not_after < horizon,
+            };
+            if !needs_issuance {
+                continue;
+            }
+
+            tracing::info!(hostname = %apex, "issuing/renewing reservation wildcard cert via ACME DNS-01");
+            let opts = IssueOptions {
+                acme_directory: self.opts.acme_directory.clone(),
+                contact_email: self.opts.contact_email.clone(),
+                base_domain: apex.clone(),
+                temporary_label: None,
+            };
+            match issue_wildcard(&*self.dns, &opts, &self.data_key_b64).await {
+                Ok(issued) => {
+                    let r1 = dao::upsert_cert(
+                        &self.db,
+                        &wildcard_name,
+                        &issued.cert_chain_pem,
+                        &issued.key_pem_encrypted,
+                        issued.not_after,
+                    )
+                    .await;
+                    let r2 = dao::upsert_cert(
+                        &self.db,
+                        &apex,
+                        &issued.cert_chain_pem,
+                        &issued.key_pem_encrypted,
+                        issued.not_after,
+                    )
+                    .await;
+                    if let Err(e) = r1.or(r2) {
+                        tracing::warn!(e = %format!("{e:#}"), hostname = %apex, "reservation wildcard persist failed");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(e = %format!("{e:#}"), hostname = %apex, "reservation wildcard issuance failed");
+                }
+            }
+        }
         let _ = self.store.refresh().await;
         Ok(())
     }

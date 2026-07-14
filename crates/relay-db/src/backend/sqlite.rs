@@ -321,6 +321,13 @@ pub(crate) async fn find_reservation_by_label(
     Ok(row)
 }
 
+pub(crate) async fn list_all_reservations(db: &Db) -> Result<Vec<Reservation>, DbError> {
+    let rows = sqlx::query_as::<_, Reservation>("SELECT * FROM reservations ORDER BY label")
+        .fetch_all(pool(db))
+        .await?;
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 // tunnels
 // ---------------------------------------------------------------------------
