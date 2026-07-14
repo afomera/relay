@@ -30,6 +30,22 @@ services:
       - ./relayd.toml:/etc/relay/relayd.toml:ro
       - relay-data:/var/lib/relay
     restart: unless-stopped
+    # Bump the file-descriptor cap. relayd holds an fd per live tunnel +
+    # accepted socket; the default (often 1024) saturates under load and
+    # every subsequent accept() fails with "Too many open files", wedging
+    # the listener without exiting.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    # Cap container logs. Without this, a tight error-spam loop can grow the
+    # json-file log until it fills the host disk (which then also blocks
+    # `docker restart`). 50m x 5 = 250m ceiling per container.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
     depends_on:
       - postgres
 
@@ -42,6 +58,11 @@ services:
     volumes:
       - relay-pg:/var/lib/postgresql/data
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
 
 volumes:
   relay-data:
