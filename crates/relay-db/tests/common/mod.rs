@@ -84,6 +84,16 @@ pub async fn run_basic_crud_suite(db: &Db) {
         "expected UniqueViolation, got {err:?}"
     );
 
+    // `list_all_reservations` spans every org — the renewal worker uses it to
+    // mint each reservation's `*.<label>.<base>` wildcard cert. A second org
+    // with its own reservation must show up alongside the first, ordered by
+    // label.
+    let org2 = relay_db::create_org(db, "beta org", "beta").await.unwrap();
+    relay_db::create_reservation(db, org2.id, "beta").await.unwrap();
+    let all = relay_db::list_all_reservations(db).await.unwrap();
+    let labels: Vec<&str> = all.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, vec!["andrea", "beta"], "expected both orgs' reservations, sorted by label");
+
     // ---- api tokens ----
     let tok_id = relay_db::create_api_token(
         db,

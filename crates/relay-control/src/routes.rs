@@ -660,7 +660,21 @@ async fn create_reservation(
         return (StatusCode::BAD_REQUEST, "label must be [a-z0-9-]+ and not start/end with '-'")
             .into_response();
     }
-    let _ = dao::create_reservation(&state.db, org.id, &label).await;
+    if dao::create_reservation(&state.db, org.id, &label).await.is_ok() {
+        // Kick off the `*.<label>.<base>` wildcard cert in the background so
+        // deep subdomains (`foo.<label>.<base>`) get a trusted cert rather
+        // than the self-signed fallback. `None` in dev / when ACME isn't
+        // configured — the renewal worker also picks it up on its next tick.
+        if let Some(issuer) = state.cert_issuer.clone() {
+            let base = state.config.base_domain.clone();
+            let label = label.clone();
+            tokio::spawn(async move {
+                if let Err(e) = issuer.ensure_reservation_cert(&label, &base).await {
+                    tracing::warn!(%label, e = %format!("{e:#}"), "reservation wildcard cert issuance failed");
+                }
+            });
+        }
+    }
     Redirect::to("/reservations").into_response()
 }
 

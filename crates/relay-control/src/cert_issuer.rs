@@ -11,7 +11,9 @@
 
 use std::sync::Arc;
 
-use relay_acme::{CertStore, Http01Pending, IssueOptions, issue_dns01_custom, issue_http01};
+use relay_acme::{
+    CertStore, Http01Pending, IssueOptions, issue_dns01_custom, issue_http01, issue_wildcard,
+};
 use relay_db as dao;
 use relay_db::Db;
 use relay_dns::DnsProvider;
@@ -107,6 +109,66 @@ impl CertIssuerCtx {
         }
         self.store.refresh().await?;
         tracing::info!(%hostname, "cert installed");
+        Ok(())
+    }
+
+    /// Issue a `*.<label>.<base>` wildcard cert for a reserved subdomain and
+    /// persist it, so `anything.<label>.<base>` gets a trusted cert instead
+    /// of the self-signed fallback. Spawned in the background when a
+    /// reservation is created so HTTPS is ready by the user's first request.
+    ///
+    /// Unlike wildcard *custom* domains (`ensure_cert` with a slug), a
+    /// reservation lives under the base domain we control, so this is a plain
+    /// DNS-01 in our own zone via `issue_wildcard` — no CNAME delegation.
+    /// Idempotent: skips when the wildcard cert is already > 30 days from
+    /// expiry.
+    pub async fn ensure_reservation_cert(
+        &self,
+        label: &str,
+        base_domain: &str,
+    ) -> anyhow::Result<()> {
+        let apex = format!("{label}.{base_domain}");
+        let wildcard_name = format!("*.{apex}");
+        if let Ok(Some(existing)) = dao::latest_cert_for(&self.db, &wildcard_name).await {
+            let horizon =
+                (time::OffsetDateTime::now_utc() + time::Duration::days(30)).unix_timestamp();
+            if existing.not_after > horizon {
+                tracing::debug!(%apex, "reservation cert already valid, skipping issuance");
+                return Ok(());
+            }
+        }
+
+        let dns = self
+            .dns
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("reservation wildcard cert requires [dns] provider"))?;
+        let opts = IssueOptions {
+            acme_directory: self.acme_directory.clone(),
+            contact_email: self.contact_email.clone(),
+            base_domain: apex.clone(),
+            temporary_label: None,
+        };
+        tracing::info!(%apex, "issuing DNS-01 reservation wildcard cert");
+        let issued = issue_wildcard(&**dns, &opts, &self.data_key_b64).await?;
+
+        dao::upsert_cert(
+            &self.db,
+            &wildcard_name,
+            &issued.cert_chain_pem,
+            &issued.key_pem_encrypted,
+            issued.not_after,
+        )
+        .await?;
+        dao::upsert_cert(
+            &self.db,
+            &apex,
+            &issued.cert_chain_pem,
+            &issued.key_pem_encrypted,
+            issued.not_after,
+        )
+        .await?;
+        self.store.refresh().await?;
+        tracing::info!(%apex, "reservation wildcard cert installed");
         Ok(())
     }
 }

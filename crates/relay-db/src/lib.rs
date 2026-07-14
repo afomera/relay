@@ -300,6 +300,14 @@ pub async fn find_reservation_by_label(
     dispatch!(db, find_reservation_by_label(label))
 }
 
+/// Every reservation across all orgs. Used by the renewal worker to mint a
+/// `*.<label>.<base>` wildcard cert per reservation. Reservations live under
+/// the base domain Relay controls, so issuance is a direct DNS-01 in our own
+/// zone — no CNAME delegation like wildcard custom domains need.
+pub async fn list_all_reservations(db: &Db) -> Result<Vec<Reservation>, DbError> {
+    dispatch!(db, list_all_reservations())
+}
+
 // ---- tunnels --------------------------------------------------------------
 
 pub async fn upsert_tunnel_by_hostname(
